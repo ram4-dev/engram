@@ -1,11 +1,8 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Engram — Post-compaction hook for Claude Code
 #
 # When compaction happens, inject Memory Protocol + context and instruct
 # the agent to persist the compacted summary via mem_session_summary.
-
-ENGRAM_PORT="${ENGRAM_PORT:-7437}"
-ENGRAM_URL="http://127.0.0.1:${ENGRAM_PORT}"
 
 # Load shared helpers
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -15,22 +12,28 @@ source "${SCRIPT_DIR}/_helpers.sh"
 INPUT=$(cat)
 SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // empty')
 CWD=$(echo "$INPUT" | jq -r '.cwd // empty')
-PROJECT=$(detect_project "$CWD")
 
-# Ensure session exists
-if [ -n "$SESSION_ID" ] && [ -n "$PROJECT" ]; then
-  curl -sf "${ENGRAM_URL}/sessions" \
-    -X POST \
-    -H "Content-Type: application/json" \
-    -d "$(jq -n --arg id "$SESSION_ID" --arg project "$PROJECT" --arg dir "$CWD" \
-      '{id: $id, project: $project, directory: $dir}')" \
-    > /dev/null 2>&1
-fi
+# Ensure session exists. Claude keeps the session ID across compaction as it
+# does on --resume, so the root may already be ended; resume=true lets the
+# server register a live continuation instead of refusing with
+# session_already_ended, which would leave every later write denied by the
+# PreToolUse gate. Registers exactly like session-start.sh.
+engram_claude_lifecycle_context "$SESSION_ID" "$CWD" "$INPUT"
+PROJECT="$CLAUDE_LIFECYCLE_PROJECT"
 
 # Fetch context from previous sessions
-ENCODED_PROJECT=$(printf '%s' "$PROJECT" | jq -sRr @uri)
-CONTEXT=$(curl -sf "${ENGRAM_URL}/context?project=${ENCODED_PROJECT}" --max-time 3 2>/dev/null | jq -r '.context // empty')
+CONTEXT=""
+if [ -n "$PROJECT" ]; then
+  ENCODED_PROJECT=$(printf '%s' "$PROJECT" | jq -sRr @uri)
+  # Same bounded request as session-start.sh: compact bullets (titles kept,
+  # 300-char body previews dropped), a pinned-section ceiling, and a 16 KiB total cap.
+  CONTEXT=$(engram_curl -sf "${ENGRAM_URL}/context?project=${ENCODED_PROJECT}&compact=1&pinned=20&max_bytes=16384" --max-time 3 | jq -r '.context // empty' 2>/dev/null)
+fi
 
+if [ "${ENGRAM_PROFILE:-}" = core ]; then
+  engram_print_core_context compact "$CONTEXT"
+  exit 0
+fi
 # Resolve protocol verbosity mode for this slug. All slim/full branching
 # (including the engram-version floor check) lives in Go — see `engram
 # protocol-mode`. A missing/old engram binary or an unrecognized subcommand
@@ -46,36 +49,8 @@ fi
 # and the numbered recovery steps that follow it stay unconditional (they are
 # the compaction-recovery contract itself, not the duplicated protocol text).
 if [ "$mode" != "slim" ]; then
+  engram_print_memory_protocol
 cat <<'PROTOCOL'
-## Engram Persistent Memory — ACTIVE PROTOCOL
-
-You have engram memory tools. This protocol is MANDATORY and ALWAYS ACTIVE.
-
-### CORE TOOLS — always available, no ToolSearch needed
-mem_save, mem_search, mem_context, mem_session_summary, mem_get_observation, mem_save_prompt
-
-Use ToolSearch for other tools: mem_update, mem_suggest_topic_key, mem_session_start, mem_session_end, mem_stats, mem_delete, mem_timeline, mem_capture_passive
-
-### PROACTIVE SAVE — do NOT wait for user to ask
-Call `mem_save` IMMEDIATELY after ANY of these:
-- Decision made (architecture, convention, workflow, tool choice)
-- Bug fixed (include root cause)
-- Convention or workflow documented/updated
-- Notion/Jira/GitHub artifact created or updated with significant content
-- Non-obvious discovery, gotcha, or edge case found
-- Pattern established (naming, structure, approach)
-- User preference or constraint learned
-- Feature implemented with non-obvious approach
-
-**Self-check after EVERY task**: "Did I just make a decision, fix a bug, learn something, or establish a convention? If yes → mem_save NOW."
-
-### SEARCH MEMORY when:
-- User asks to recall anything ("remember", "what did we do", or the equivalent in the user's language)
-- Starting work on something that might have been done before
-- User mentions a topic you have no context on
-
-### SESSION CLOSE — before saying "done":
-Call `mem_session_summary` with: Goal, Discoveries, Accomplished, Next Steps, Relevant Files.
 
 ---
 
